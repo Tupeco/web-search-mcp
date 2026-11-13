@@ -97,6 +97,10 @@ The server logs one JSON line per event to stdout (`docker logs web-search-mcp`)
 | `[limits] max_request_body_bytes` | `1000000` | Maximum request body the model can send. |
 | `[limits] max_redirects` | `5` | Redirect limit (GET only). |
 | `[limits] default_output_chars`, `max_output_chars` | `40000`, `200000` | Default and maximum `max_length` of a tool result. |
+| `[limits] jq_timeout_ms` | `2000` | Wall-clock limit for one jq filter. The worker process is killed when it passes. |
+| `[limits] jq_max_memory_bytes` | `268435456` | Address-space limit of the jq worker process (at least 32 MB). |
+| `[limits] max_concurrent_jq` | `2` | jq workers that may run at once. Further filters wait up to `jq_timeout_ms` for a free slot. |
+| `[presets.<name>]` | none | Saved `http_get` arguments: `url` (required), `extract`, `jq` and an optional `description` shown to the model. Names may use letters, digits, `_` and `-`. |
 | `[[clients]]` | (required) | One entry per token: `name`, `token_sha256`, and an `[clients.allow]` table mapping `GET`, `POST`, `PUT`, `PATCH`, `DELETE` to lists of URL patterns. A method with no patterns is disabled. |
 
 ### URL patterns
@@ -152,13 +156,47 @@ POST, PUT, PATCH and DELETE also take a `body` string. Without a `Content-Type` 
 
 `http_get` follows redirects. Each redirect target must pass the allowlist and the network guard, and `Authorization` and `Cookie` are dropped when a redirect leaves the original origin. The other methods return a 3xx response as-is and never retry a request.
 
-The result starts with the status line and the key headers, followed by the body. Bodies are decompressed (gzip, deflate or br) and decoded using the response charset. Binary bodies are not returned. An HTTP error status is a normal result. Denials, invalid arguments and network failures are tool errors.
+### Structured data: `extract`, `jq` and `preset` (http_get)
+
+Some pages embed all their data as JSON but are far too big to read whole, and some render in the browser and contain no data at all. For the first kind, `http_get` can pull the JSON out and filter it on the server, so the model gets back a few KB:
+
+- `extract`: `next_data` parses `<script id="__NEXT_DATA__">` (Next.js), `json_ld` returns every `<script type="application/ld+json">` block as one array (schema.org, e.g. `JobPosting`), and `script:<css selector>` parses the text of the first matching element (e.g. `script:#__NUXT_DATA__`). A missing target or invalid JSON is an error, never the raw page. Invalid JSON-LD blocks are skipped with a note as long as one block is valid.
+- `jq`: a jq filter applied to the extracted JSON, or, without `extract`, to a JSON response body. The output is pretty-printed JSON, and `max_length` / `offset` apply to it.
+- `preset`: the name of a `[presets.<name>]` entry in `config.toml`, which supplies `url`, `extract` and `jq`. Arguments given in the call override the preset's. Presets whose URL the connection may not fetch are hidden, and a preset URL must pass the allowlist like any other. The available presets are listed in the `http_get` description (and the schema's `enum`), and in `allowlist_info`.
+
+```toml
+[presets.finitec_gigs]
+description = "Open gigs at Finitec (rootsof.ai), compact"
+url = "https://www.rootsof.ai/gigs"
+extract = "next_data"
+jq = '''
+[.. | objects | select(has("gigs") and has("gigCategories")) | .gigs[]
+ | select(.roots == false)
+ | {id, published_at, title: (.description_en.title // .description_fi.title)}]
+'''
+```
+
+Extraction needs the whole body, so a response cut off at `max_download_bytes` is an error. HTML is parsed with [lol_html](https://github.com/cloudflare/lol-html), a streaming parser (no DOM, no browser), on the blocking thread pool.
+
+jq filters come from the model and are treated as untrusted. They are evaluated with [jaq](https://github.com/01mf02/jaq), a jq clone in Rust, in a child process of the server binary (`web-search-mcp jq-worker`), so a runaway filter can't exhaust the server's memory or stack. The child:
+
+- starts with an empty environment, and `env` / `$ENV` are `{}` regardless;
+- can't load jq modules or data files (`include` / `import`), and jaq has no file or network functions;
+- runs under `RLIMIT_AS` (`jq_max_memory_bytes`), `RLIMIT_CPU`, `RLIMIT_NOFILE=3` (no new files or sockets), `RLIMIT_NPROC=0` (no new processes) and `RLIMIT_FSIZE=0`;
+- is killed after `jq_timeout_ms`, and its output is capped at `max_download_bytes`.
+
+Failures (syntax errors, timeouts, out of memory, recursion too deep) come back as tool errors; the server keeps serving other requests. `/proc/self/exe` is used to start the worker, so nothing extra is needed in the Docker image.
+
+### Results
+
+The result starts with the status line and the key headers, followed by the body. With `extract` or `jq`, the headers are left out (unless `include_headers` is set) and the body is the JSON. Bodies are decompressed (gzip, deflate or br) and decoded using the response charset. Binary bodies are not returned. An HTTP error status is a normal result. Denials, invalid arguments and network failures are tool errors.
 
 ## Security notes
 
 - **Tokens:** they are 256-bit random values, and only their SHA-256 is stored. Use a separate token for each job.
 - **Network guard:** the private-network check runs on the resolved IP address, and the connection goes to that same address, so DNS rebinding can't get around it. IPv4-mapped, NAT64 and 6to4 forms of private IPv4 addresses are blocked too. Environment proxy settings are ignored.
 - **Not a filter for content:** an allowed page can still contain text that tries to steer the model (prompt injection). Keep POST, PUT, PATCH and DELETE allowlists as narrow as the job allows.
+- **jq filters:** run in a sandboxed child process; see [Structured data](#structured-data-extract-jq-and-preset-http_get).
 - **Protocol:** the server implements the stateless subset of MCP Streamable HTTP (JSON responses, no sessions, no server-sent events). That's all a tools-only server needs.
 
 ## Development

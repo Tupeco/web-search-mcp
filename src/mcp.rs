@@ -9,7 +9,8 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", 
 
 const INSTRUCTIONS: &str = "Makes HTTP requests from the user's own server. Each HTTP method is a separate tool, \
     and only URLs matching the allowlist in that tool's description are permitted. \
-    Use format=\"text\" to read HTML pages as plain text.";
+    Use format=\"text\" to read HTML pages as plain text. For structured data, http_get can extract JSON \
+    embedded in a page (extract) and filter it server-side with jq, or run a server-defined preset.";
 
 pub fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
@@ -31,7 +32,7 @@ async fn dispatch(method: &str, params: &Value, ctx: &ToolContext<'_>) -> Result
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": list_tools(ctx.policy, &ctx.config.limits)})),
+        "tools/list" => Ok(json!({"tools": list_tools(ctx.policy, ctx.config)})),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).ok_or((-32602, "Missing tool name".to_string()))?;
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));

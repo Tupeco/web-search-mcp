@@ -3,6 +3,7 @@
 
 use crate::config::{Client, Config, hash_token};
 use crate::fetch::Fetcher;
+use crate::jq::{JqLimits, JqRunner};
 use crate::log::Logger;
 use crate::mcp::{SUPPORTED_PROTOCOL_VERSIONS, handle_message, rpc_error};
 use crate::policy::{Policy, parse_client_rules};
@@ -13,17 +14,45 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct App {
     config: Config,
     fetcher: Fetcher,
+    jq: JqRunner,
     log: Logger,
 }
 
+/// The running executable, which also serves as the jq worker.
+fn own_executable() -> Result<PathBuf, String> {
+    // /proc/self/exe keeps working even if the file is replaced while running.
+    let proc_exe = PathBuf::from("/proc/self/exe");
+    if proc_exe.exists() {
+        return Ok(proc_exe);
+    }
+    std::env::current_exe().map_err(|e| format!("cannot find the server executable for the jq worker: {e}"))
+}
+
 pub fn router(config: Config, log: Logger) -> Result<Router, String> {
+    router_with_jq_worker(config, log, own_executable()?)
+}
+
+/// Like [`router`], with the executable that runs jq filters (`<exe> jq-worker ...`).
+pub fn router_with_jq_worker(config: Config, log: Logger, jq_worker: PathBuf) -> Result<Router, String> {
     let fetcher = Fetcher::new(&config)?;
-    let app = Arc::new(App { config, fetcher, log });
+    let limits = &config.limits;
+    let jq = JqRunner::new(
+        jq_worker,
+        JqLimits {
+            timeout: Duration::from_millis(limits.jq_timeout_ms),
+            max_memory_bytes: limits.jq_max_memory_bytes,
+            max_output_bytes: limits.max_download_bytes,
+            max_concurrent: limits.max_concurrent_jq,
+        },
+    );
+    let app = Arc::new(App { config, fetcher, jq, log });
     Ok(Router::new().fallback(handle).with_state(app))
 }
 
@@ -154,6 +183,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
         token_in_url,
         policy: &policy,
         fetcher: &app.fetcher,
+        jq: &app.jq,
         log: &app.log,
     };
     let mut responses = Vec::new();

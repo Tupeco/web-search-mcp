@@ -11,6 +11,18 @@ use std::sync::OnceLock;
 use web_search_mcp::config::{Config, hash_token, to_hex};
 use web_search_mcp::{log, server};
 
+const NEXT_DATA_HTML: &str = include_str!("fixtures/next_data.html");
+const JSON_LD_HTML: &str = include_str!("fixtures/json_ld.html");
+const PLAIN_HTML: &str = include_str!("fixtures/plain.html");
+
+/// The filter of the issue's acceptance test, run against the saved Next.js page.
+const GIGS_FILTER: &str = r#"[.. | objects | select(has("gigs") and has("gigCategories")) | .gigs[]
+ | select(.roots == false)
+ | {id, published_at, categories,
+    title: (.description_en.title // .description_fi.title),
+    location: (.description_en.location // .description_fi.location),
+    agent: .agent.full_name}]"#;
+
 const TOKEN: &str = "full-access-token";
 const GET_ONLY_TOKEN: &str = "get-only-token";
 
@@ -43,6 +55,19 @@ async fn start_target() -> String {
     serve(
         Router::new()
             .route("/page", get(move || async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html) }))
+            .route("/next", get(|| async { ([(header::CONTENT_TYPE, "text/html")], NEXT_DATA_HTML) }))
+            .route("/jobs", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], JSON_LD_HTML) }))
+            .route("/plain", get(|| async { ([(header::CONTENT_TYPE, "text/html")], PLAIN_HTML) }))
+            .route(
+                "/missing",
+                get(|| async { (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/html")], PLAIN_HTML) }),
+            )
+            .route(
+                "/api",
+                get(|| async {
+                    ([(header::CONTENT_TYPE, "application/json")], r#"{"items": [{"id": 1}, {"id": 2}]}"#)
+                }),
+            )
             .route("/echo", any(echo))
             .route("/redirect-ok", get(|| async { Redirect::to("/page") }))
             .route("/redirect-out", get(|| async { Redirect::to("https://evil.example/steal") }))
@@ -86,6 +111,8 @@ allow_private_networks = true
 [limits]
 timeout_ms = 1000
 max_download_bytes = 5000
+jq_timeout_ms = 1500
+max_concurrent_jq = 8
 
 [[clients]]
 name = "full"
@@ -100,7 +127,18 @@ name = "get-only"
 token_sha256 = "{get_only}"
 [clients.allow]
 GET = ["*"]
+
+[presets.gigs]
+description = "Open gigs from the test site"
+url = "{target}/next"
+extract = "next_data"
+jq = '''{gigs_filter}'''
+
+[presets.jobs]
+url = "{target}/jobs"
+extract = "json_ld"
 "#,
+        gigs_filter = GIGS_FILTER,
         full = to_hex(&hash_token(TOKEN)),
         get_only = to_hex(&hash_token(GET_ONLY_TOKEN)),
     )
@@ -108,7 +146,8 @@ GET = ["*"]
 
 async fn start_mcp(target: &str, extra: &str) -> String {
     let config = Config::from_toml(&config_toml(target, extra)).unwrap();
-    format!("{}/mcp", serve(server::router(config, log::null_logger()).unwrap()).await)
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_web-search-mcp"));
+    format!("{}/mcp", serve(server::router_with_jq_worker(config, log::null_logger(), worker).unwrap()).await)
 }
 
 struct Env {
@@ -500,4 +539,197 @@ async fn transport_details() {
     let base = env.mcp.trim_end_matches("/mcp");
     assert_eq!(reqwest::get(format!("{base}/healthz")).await.unwrap().status(), StatusCode::OK);
     assert_eq!(reqwest::get(format!("{base}/other")).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// extract / jq / preset
+// ---------------------------------------------------------------------------
+
+async fn call_result(url: &str, args: Value) -> (String, bool) {
+    let body = call(url, "http_get", args, TOKEN, &[]).await;
+    let result = &body["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no text in {body}")).to_owned();
+    (text, result["isError"] == true)
+}
+
+/// The JSON after the status line.
+fn json_body(text: &str) -> Value {
+    let (head, json) = text.split_once("\n\n").unwrap_or_else(|| panic!("no body in {text:?}"));
+    assert!(head.starts_with("HTTP 200"), "{text}");
+    serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {json}"))
+}
+
+#[tokio::test]
+async fn extract_next_data_and_filter_with_jq() {
+    let env = env();
+    let jq = r#"[.. | objects | select(has("gigs") and has("gigCategories")) | .gigs[] | select(.roots == false) | .id] | length"#;
+    let (text, error) =
+        call_result(&env.mcp, json!({"url": format!("{}/next", env.target), "extract": "next_data", "jq": jq})).await;
+    assert!(!error, "{text}");
+    assert_eq!(text, "HTTP 200 OK\n\n3");
+
+    // Without jq: the whole embedded JSON, pretty-printed, keys in document order.
+    let (text, error) =
+        call_result(&env.mcp, json!({"url": format!("{}/next", env.target), "extract": "next_data"})).await;
+    assert!(!error, "{text}");
+    assert!(text.starts_with("HTTP 200 OK\n\n{\n  \"props\": {"), "{text}");
+    assert_eq!(json_body(&text)["page"], "/gigs");
+}
+
+#[tokio::test]
+async fn presets_supply_url_extract_and_jq() {
+    let env = env();
+    let (text, error) = call_result(&env.mcp, json!({"preset": "gigs"})).await;
+    assert!(!error, "{text}");
+    assert!(text.len() < 40_000);
+    let gigs = json_body(&text);
+    let gigs = gigs.as_array().unwrap();
+    assert_eq!(gigs.len(), 3);
+    for gig in gigs {
+        assert!(gig["title"].is_string() && gig["published_at"].is_string(), "{gig}");
+    }
+    assert_eq!(gigs[0]["title"], "Cloud & Platform Engineer");
+    assert_eq!(gigs[1]["title"], "Ohjelmistotestaaja");
+
+    // Explicit arguments override the preset's.
+    let (text, _) = call_result(
+        &env.mcp,
+        json!({"preset": "gigs", "jq": "[.. | objects | select(has(\"gigCategories\")) | .gigs[]] | length"}),
+    )
+    .await;
+    assert_eq!(json_body(&text), json!(4));
+    let (text, error) = call_result(&env.mcp, json!({"preset": "gigs", "url": format!("{}/plain", env.target)})).await;
+    assert!(error && text.contains("not found"), "{text}");
+
+    let (text, error) =
+        call_result(&env.mcp, json!({"preset": "jobs", "jq": "map(.title // .[\"@graph\"][0].title)"})).await;
+    assert!(!error, "{text}");
+    let (json, note) = text.rsplit_once('\n').unwrap();
+    assert_eq!(json_body(json), json!([null, "Backend Developer", "Data Engineer"]));
+    assert_eq!(note, "[skipped 1 of 4 JSON-LD blocks that are not valid JSON (trailing comma at line 1 column 77)]");
+
+    let (text, error) = call_result(&env.mcp, json!({"preset": "nope"})).await;
+    assert!(error);
+    assert_eq!(text, "Invalid arguments: unknown preset \"nope\"; available: gigs, jobs");
+}
+
+#[tokio::test]
+async fn presets_are_listed_and_still_subject_to_the_allowlist() {
+    let env = env();
+    let reply = rpc(&env.mcp, "tools/list", json!({})).await;
+    let get = &reply.body["result"]["tools"][0];
+    assert_eq!(get["name"], "http_get");
+    assert_eq!(get["inputSchema"]["properties"]["preset"]["enum"], json!(["gigs", "jobs"]));
+    assert_eq!(get["inputSchema"]["required"], json!([]));
+    let description = get["description"].as_str().unwrap();
+    assert!(description.contains("- gigs: Open gigs from the test site"), "{description}");
+    assert!(description.contains(&format!("- jobs: {}/jobs", env.target)), "{description}");
+
+    // A connector allowlist that excludes the preset's URL hides and blocks it.
+    let only_api = format!("{}/api", env.target);
+    let headers = [("x-allow-get", only_api.as_str())];
+    let reply = rpc_with(&env.mcp, "tools/list", json!({}), Some(TOKEN), &headers).await;
+    let schema = &reply.body["result"]["tools"][0]["inputSchema"];
+    assert!(schema["properties"]["preset"].get("enum").is_none(), "{schema}");
+    assert_eq!(schema["required"], json!(["url"]));
+    let body = call(&env.mcp, "http_get", json!({"preset": "gigs"}), TOKEN, &headers).await;
+    assert_eq!(body["result"]["isError"], true);
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "Invalid arguments: unknown preset \"gigs\"; no presets are available");
+    let body = call(&env.mcp, "http_get", json!({"preset": "jobs", "url": only_api}), TOKEN, &headers).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+}
+
+#[tokio::test]
+async fn extraction_errors_are_clear() {
+    let env = env();
+    let target = &env.target;
+    let (text, error) = call_result(&env.mcp, json!({"url": format!("{target}/plain"), "extract": "next_data"})).await;
+    assert!(error);
+    assert!(text.starts_with("Extraction failed: not found: the page has no <script id=\"__NEXT_DATA__\">"), "{text}");
+    let (text, _) = call_result(&env.mcp, json!({"url": format!("{target}/missing"), "extract": "json_ld"})).await;
+    assert!(text.starts_with("Extraction failed (HTTP 404 Not Found): not found"), "{text}");
+    let (text, _) = call_result(&env.mcp, json!({"url": format!("{target}/plain"), "jq": "."})).await;
+    assert!(text.contains("not JSON (content-type text/html)") && text.contains("add extract="), "{text}");
+    let (text, _) = call_result(&env.mcp, json!({"url": format!("{target}/big"), "jq": "."})).await;
+    assert!(text.contains("larger than the server's download limit of 5000 bytes"), "{text}");
+    let (text, _) =
+        call_result(&env.mcp, json!({"url": format!("{target}/next"), "extract": "next_data", "jq": ".["})).await;
+    assert!(text.starts_with("Extraction failed: jq syntax error"), "{text}");
+    let (text, _) =
+        call_result(&env.mcp, json!({"url": format!("{target}/next"), "extract": "next_data", "jq": ".page | .x"}))
+            .await;
+    assert!(text.starts_with("Extraction failed: jq error: cannot index"), "{text}");
+    let (text, _) = call_result(&env.mcp, json!({"url": format!("{target}/api"), "jq": "[range(10000)]"})).await;
+    assert!(text.contains("jq output exceeds the server limit of 5000 bytes"), "{text}");
+
+    for (args, message) in [
+        (json!({"url": format!("{target}/next"), "extract": "html"}), "\"extract\" must be"),
+        (json!({"url": format!("{target}/next"), "extract": "next_data", "format": "text"}), "cannot be combined"),
+        (json!({"url": format!("{target}/next"), "jq": ""}), "\"jq\" must be a non-empty string"),
+        (json!({"extract": "next_data"}), "\"url\" must be a non-empty string"),
+    ] {
+        let (text, error) = call_result(&env.mcp, args).await;
+        assert!(error && text.starts_with("Invalid arguments") && text.contains(message), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn jq_on_json_responses_and_paging() {
+    let env = env();
+    let url = format!("{}/api", env.target);
+    let (text, error) = call_result(&env.mcp, json!({"url": url, "jq": ".items[] | .id"})).await;
+    assert!(!error, "{text}");
+    assert_eq!(text, "HTTP 200 OK\n\n1\n2");
+    let (text, _) = call_result(&env.mcp, json!({"url": url, "jq": ".items", "max_length": 10, "offset": 2})).await;
+    assert!(text.starts_with("HTTP 200 OK\n\n  {\n    \"i\n[showing"), "{text}");
+    assert!(text.ends_with("[showing characters 2-12 of 44; call again with offset=12 to read more]"), "{text}");
+}
+
+#[tokio::test]
+async fn jq_cannot_read_the_environment() {
+    // SAFETY: set before any worker starts in this test; other tests don't read it.
+    unsafe { std::env::set_var("WEB_SEARCH_MCP_TEST_SECRET", "hunter2") };
+    let env = env();
+    let url = format!("{}/api", env.target);
+    for filter in ["$ENV", "env", "[$ENV, env] | map(keys)"] {
+        let (text, error) = call_result(&env.mcp, json!({"url": url, "jq": filter})).await;
+        assert!(!error, "{text}");
+        assert!(!text.contains("hunter2") && !text.contains("PATH"), "{text}");
+    }
+    let (text, _) = call_result(&env.mcp, json!({"url": url, "jq": "$ENV"})).await;
+    assert_eq!(text, "HTTP 200 OK\n\n{}");
+    let (text, error) = call_result(&env.mcp, json!({"url": url, "jq": "import \"/etc/passwd\" as $p; $p"})).await;
+    assert!(error && text.contains("module loading not supported"), "{text}");
+}
+
+#[tokio::test]
+async fn runaway_jq_filters_are_stopped_without_blocking_the_server() {
+    let env = env();
+    let url = format!("{}/api", env.target);
+    let started = std::time::Instant::now();
+    let runaway = tokio::spawn({
+        let mcp = env.mcp.clone();
+        let url = url.clone();
+        async move { call_result(&mcp, json!({"url": url, "jq": "[range(1e12)]"})).await }
+    });
+    // Other requests are answered while the filter runs.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let quick = std::time::Instant::now();
+    let (text, error) = call_result(&env.mcp, json!({"url": url, "jq": ".items | length"})).await;
+    assert!(!error && text.ends_with("\n2"), "{text}");
+    assert!(quick.elapsed() < std::time::Duration::from_millis(1000), "{:?}", quick.elapsed());
+
+    let (text, error) = runaway.await.unwrap();
+    assert!(error, "{text}");
+    assert!(text.contains("exceeded the time limit of 1500 ms"), "{text}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    // Deep recursion and huge allocations end in an error, not a crash.
+    let (text, _) = call_result(&env.mcp, json!({"url": url, "jq": "def f: f + 1; f"})).await;
+    assert!(text.contains("recursion too deep"), "{text}");
+    let (text, _) = call_result(&env.mcp, json!({"url": url, "jq": "[range(1e8)] | length"})).await;
+    assert!(text.contains("memory limit") || text.contains("time limit"), "{text}");
+    let (text, _) = call_result(&env.mcp, json!({"url": url, "jq": ".items | length"})).await;
+    assert!(text.ends_with("\n2"), "{text}");
 }

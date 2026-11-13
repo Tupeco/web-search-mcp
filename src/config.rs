@@ -1,6 +1,7 @@
 //! Server configuration, loaded from a TOML file.
 
-use crate::policy::RuleSet;
+use crate::extract::Extract;
+use crate::policy::{RuleSet, parse_target_url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -15,6 +16,19 @@ pub struct Limits {
     pub max_redirects: usize,
     pub default_output_chars: usize,
     pub max_output_chars: usize,
+    pub jq_timeout_ms: u64,
+    pub jq_max_memory_bytes: u64,
+    pub max_concurrent_jq: usize,
+}
+
+/// Saved http_get arguments, selected with the `preset` argument.
+#[derive(Debug)]
+pub struct Preset {
+    pub name: String,
+    pub description: Option<String>,
+    pub url: String,
+    pub extract: Option<Extract>,
+    pub jq: Option<String>,
 }
 
 #[derive(Debug)]
@@ -35,6 +49,7 @@ pub struct Config {
     pub user_agent: String,
     pub limits: Limits,
     pub clients: Vec<Client>,
+    pub presets: Vec<Preset>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +69,17 @@ struct RawConfig {
     limits: RawLimits,
     #[serde(default)]
     clients: Vec<RawClient>,
+    #[serde(default)]
+    presets: BTreeMap<String, RawPreset>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPreset {
+    description: Option<String>,
+    url: String,
+    extract: Option<String>,
+    jq: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -72,6 +98,9 @@ struct RawLimits {
     max_redirects: Option<usize>,
     default_output_chars: Option<usize>,
     max_output_chars: Option<usize>,
+    jq_timeout_ms: Option<u64>,
+    jq_max_memory_bytes: Option<u64>,
+    max_concurrent_jq: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +172,13 @@ impl Config {
             max_redirects: l.max_redirects.unwrap_or(5),
             default_output_chars: positive(l.default_output_chars, 40_000, "default_output_chars").map_err(fail)?,
             max_output_chars: positive(l.max_output_chars, 200_000, "max_output_chars").map_err(fail)?,
+            jq_timeout_ms: positive(l.jq_timeout_ms, 2_000, "jq_timeout_ms").map_err(fail)?,
+            jq_max_memory_bytes: positive(l.jq_max_memory_bytes, 256 << 20, "jq_max_memory_bytes").map_err(fail)?,
+            max_concurrent_jq: positive(l.max_concurrent_jq, 2, "max_concurrent_jq").map_err(fail)?,
         };
+        if limits.jq_max_memory_bytes < 32 << 20 {
+            return Err(fail("limits.jq_max_memory_bytes must be at least 33554432 (32 MB)".into()));
+        }
         if limits.default_output_chars > limits.max_output_chars {
             return Err(fail("limits.default_output_chars exceeds limits.max_output_chars".into()));
         }
@@ -176,6 +211,21 @@ impl Config {
             clients.push(Client { name: c.name, token_hash, rules: Arc::new(rules) });
         }
 
+        let mut presets = Vec::new();
+        for (name, p) in raw.presets {
+            let context = format!("presets.{name}");
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return Err(fail(format!("preset name {name:?} may only contain letters, digits, \"_\" and \"-\"")));
+            }
+            parse_target_url(&p.url).map_err(|e| fail(format!("{context}.url: {e}")))?;
+            let extract =
+                p.extract.as_deref().map(Extract::parse).transpose().map_err(|e| fail(format!("{context}: {e}")))?;
+            if let Some(code) = &p.jq {
+                crate::jq::check_syntax(code).map_err(|e| fail(format!("{context}.jq: {e}")))?;
+            }
+            presets.push(Preset { name, description: p.description, url: p.url, extract, jq: p.jq });
+        }
+
         Ok(Config {
             host: raw.listen.host.unwrap_or_else(|| "127.0.0.1".into()),
             port: raw.listen.port.unwrap_or(8787),
@@ -186,6 +236,7 @@ impl Config {
             user_agent: raw.user_agent.unwrap_or_else(|| concat!("web-search-mcp/", env!("CARGO_PKG_VERSION")).into()),
             limits,
             clients,
+            presets,
         })
     }
 }
@@ -222,6 +273,22 @@ mod tests {
         assert!(err(client("").replace("GET", "FETCH")).contains("unknown HTTP method"));
         assert!(err(format!("{}{}", client(""), client("").replace("\"c\"", "\"d\""))).contains("reuses another"));
         assert!(err(String::new()).contains("at least one"));
+        assert!(err(format!("[limits]\njq_max_memory_bytes = 1000\n{}", client(""))).contains("at least"));
+    }
+
+    #[test]
+    fn presets_are_validated() {
+        let preset = |body: &str| format!("{}\n[presets.p]\n{body}\n", client(""));
+        let config =
+            Config::from_toml(&preset("url = \"https://example.com/x\"\nextract = \"json_ld\"\njq = \".[]\"")).unwrap();
+        assert_eq!(config.presets[0].name, "p");
+        assert_eq!(config.presets[0].extract, Some(Extract::JsonLd));
+        let err = |body: &str| Config::from_toml(&preset(body)).unwrap_err();
+        assert!(err("url = \"ftp://example.com\"").contains("presets.p.url"));
+        assert!(err("url = \"https://example.com\"\nextract = \"html\"").contains("\"extract\" must be"));
+        assert!(err("url = \"https://example.com\"\njq = \".[\"").contains("presets.p.jq: jq syntax error"));
+        assert!(err("url = \"https://example.com\"\nfilter = \".\"").contains("unknown field"));
+        assert!(err("extract = \"json_ld\"").contains("missing field `url`"));
     }
 
     #[test]

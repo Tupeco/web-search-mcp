@@ -1,9 +1,11 @@
 //! One MCP tool per HTTP method, so each can be permitted separately in the
 //! client (e.g. "Always allow" for http_get only in a claude.ai connector).
 
-use crate::config::{Config, Limits};
+use crate::config::{Config, Limits, Preset};
+use crate::extract::{Extract, extract};
 use crate::fetch::{FetchError, FetchRequest, FetchResponse, Fetcher};
 use crate::html_text::html_to_text;
+use crate::jq::{JqRunner, MAX_FILTER_BYTES};
 use crate::log::Logger;
 use crate::policy::{Method, Pattern, Policy, parse_target_url};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -18,6 +20,7 @@ pub struct ToolContext<'a> {
     pub token_in_url: bool,
     pub policy: &'a Policy,
     pub fetcher: &'a Fetcher,
+    pub jq: &'a JqRunner,
     pub log: &'a Logger,
 }
 
@@ -94,12 +97,23 @@ const MANAGED_HEADERS: [&str; 11] = [
 ];
 const SUMMARY_HEADERS: [&str; 4] = ["content-type", "location", "retry-after", "www-authenticate"];
 
-fn input_schema(method: Method, limits: &Limits) -> Value {
+/// Presets whose URL this connection may fetch.
+fn usable_presets<'a>(policy: &Policy, config: &'a Config) -> Vec<&'a Preset> {
+    config
+        .presets
+        .iter()
+        .filter(|p| parse_target_url(&p.url).is_ok_and(|url| policy.check(Method::Get, &url).is_ok()))
+        .collect()
+}
+
+fn input_schema(method: Method, limits: &Limits, presets: &[&Preset]) -> Value {
     let mut properties = Map::new();
-    properties.insert(
-        "url".into(),
-        json!({"type": "string", "description": "Absolute http(s) URL. It must match the allowlist in the tool description."}),
-    );
+    let url_description = if method == Method::Get && !presets.is_empty() {
+        "Absolute http(s) URL. It must match the allowlist in the tool description. Required unless \"preset\" is given."
+    } else {
+        "Absolute http(s) URL. It must match the allowlist in the tool description."
+    };
+    properties.insert("url".into(), json!({"type": "string", "description": url_description}));
     properties.insert("headers".into(), json!({
         "type": "object",
         "additionalProperties": {"type": "string"},
@@ -153,8 +167,54 @@ fn input_schema(method: Method, limits: &Limits) -> Value {
                 "description": "Follow redirects to allowed URLs."
             }),
         );
+        properties.insert(
+            "extract".into(),
+            json!({
+                "type": "string",
+                "description": "Return JSON embedded in an HTML page instead of the page: \"next_data\" (Next.js <script id=\"__NEXT_DATA__\">), \"json_ld\" (all <script type=\"application/ld+json\"> blocks as one array, e.g. schema.org JobPosting) or \"script:<css selector>\" (first matching element, e.g. \"script:#__NUXT_DATA__\"). Fails if the target is missing or not valid JSON."
+            }),
+        );
+        properties.insert(
+            "jq".into(),
+            json!({
+                "type": "string",
+                "maxLength": MAX_FILTER_BYTES,
+                "description": "jq filter applied to the extracted JSON, or to the response body if it is JSON. The result is pretty-printed JSON, and max_length/offset apply to it."
+            }),
+        );
+        let mut preset = json!({
+            "type": "string",
+            "description": "Name of a server-defined preset that supplies url, extract and jq (see the tool description). Arguments given explicitly override the preset's."
+        });
+        if !presets.is_empty() {
+            preset["enum"] = json!(presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        }
+        properties.insert("preset".into(), preset);
     }
-    json!({"type": "object", "properties": properties, "required": ["url"], "additionalProperties": false})
+    let required = if method == Method::Get && !presets.is_empty() { json!([]) } else { json!(["url"]) };
+    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+}
+
+fn structured_help(limits: &Limits, presets: &[&Preset]) -> String {
+    let mut text = format!(
+        "Structured data: for pages that embed their data as JSON (Next.js, schema.org JSON-LD, Nuxt...) or JSON APIs, \
+         use \"extract\" and/or \"jq\" to get back only the fields you need instead of the whole page. \
+         Example: {{\"url\": \"https://example.com/jobs\", \"extract\": \"json_ld\", \
+         \"jq\": \"[.[] | select(.[\\\"@type\\\"] == \\\"JobPosting\\\") | {{title, datePosted}}]\"}}. \
+         To explore unknown data first, try jq filters like \"keys\", \"paths(type == \\\"array\\\") | map(tostring) | join(\\\".\\\")\" \
+         or \"[.. | objects | select(has(\\\"title\\\"))] | length\". jq filters run with a {} ms time limit and have no access \
+         to files, the network or the environment. A page that only shows \"Loading...\" and embeds no JSON is rendered in \
+         the browser; fetch the JSON API it calls instead.",
+        limits.jq_timeout_ms
+    );
+    if !presets.is_empty() {
+        text.push_str("\n\nPresets (call with {\"preset\": \"<name>\"}):");
+        for preset in presets {
+            let about = preset.description.clone().unwrap_or_else(|| preset.url.clone());
+            text.push_str(&format!("\n- {}: {about}", preset.name));
+        }
+    }
+    text
 }
 
 const INFO_TOOL: &str = "allowlist_info";
@@ -233,23 +293,44 @@ fn allowlist_info(ctx: &ToolContext<'_>) -> String {
         limits.max_redirects,
     ));
     out.push(format!(
+        "jq filters (http_get \"jq\"): time limit {} ms, memory limit {} MB, at most {} at a time.",
+        limits.jq_timeout_ms,
+        limits.jq_max_memory_bytes >> 20,
+        limits.max_concurrent_jq,
+    ));
+    let presets = usable_presets(ctx.policy, ctx.config);
+    if !presets.is_empty() {
+        let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+        out.push(format!(
+            "Presets (http_get \"preset\", defined in config.toml [presets.<name>]): {}.",
+            names.join(", ")
+        ));
+    }
+    out.push(format!(
         "This connection sent its token {}.",
         if ctx.token_in_url { "in the URL path" } else { "in the Authorization header" }
     ));
     out.join("\n")
 }
 
-pub fn list_tools(policy: &Policy, limits: &Limits) -> Vec<Value> {
+pub fn list_tools(policy: &Policy, config: &Config) -> Vec<Value> {
+    let limits = &config.limits;
+    let presets = usable_presets(policy, config);
     let mut tools: Vec<Value> = policy
         .methods()
         .into_iter()
         .map(|method| {
             let s = spec(method);
+            let mut description = format!("{}\n\n{}", s.summary, policy.describe(method));
+            if method == Method::Get {
+                description.push_str("\n\n");
+                description.push_str(&structured_help(limits, &presets));
+            }
             json!({
                 "name": s.name,
                 "title": s.title,
-                "description": format!("{}\n\n{}", s.summary, policy.describe(method)),
-                "inputSchema": input_schema(method, limits),
+                "description": description,
+                "inputSchema": input_schema(method, limits, &presets),
                 "annotations": {
                     "title": s.title,
                     "readOnlyHint": s.read_only,
@@ -273,22 +354,64 @@ struct Args {
     offset: usize,
     include_headers: bool,
     follow_redirects: bool,
+    extract: Option<Extract>,
+    jq: Option<String>,
 }
 
-fn validate(method: Method, args: &Value, limits: &Limits) -> Result<Args, String> {
+impl Args {
+    fn structured(&self) -> bool {
+        self.extract.is_some() || self.jq.is_some()
+    }
+}
+
+fn validate(method: Method, args: &Value, policy: &Policy, config: &Config) -> Result<Args, String> {
+    let limits = &config.limits;
     let Value::Object(raw) = args else { return Err("arguments must be an object".into()) };
     // Explicit nulls count as omitted.
     let args: Map<String, Value> =
         raw.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
-    let schema = input_schema(method, limits);
+    let schema = input_schema(method, limits, &[]);
     let known = schema["properties"].as_object().expect("schema has properties");
     if let Some(unknown) = args.keys().find(|k| !known.contains_key(*k)) {
         return Err(format!("unknown argument \"{unknown}\""));
     }
+    let string = |name: &str| match args.get(name) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("\"{name}\" must be a non-empty string")),
+    };
 
-    let url = match args.get("url") {
-        Some(Value::String(s)) if !s.is_empty() => s.clone(),
-        _ => return Err("\"url\" must be a non-empty string".into()),
+    let preset = match string("preset")? {
+        None => None,
+        Some(name) => {
+            let presets = usable_presets(policy, config);
+            match presets.iter().find(|p| p.name == name) {
+                Some(preset) => Some(*preset),
+                None if presets.is_empty() => {
+                    return Err(format!("unknown preset \"{name}\"; no presets are available"));
+                }
+                None => {
+                    let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+                    return Err(format!("unknown preset \"{name}\"; available: {}", names.join(", ")));
+                }
+            }
+        }
+    };
+    let url = match (string("url")?, preset) {
+        (Some(url), _) => url,
+        (None, Some(preset)) => preset.url.clone(),
+        (None, None) => return Err("\"url\" must be a non-empty string".into()),
+    };
+    let extract = match string("extract")? {
+        Some(text) => Some(Extract::parse(&text)?),
+        None => preset.and_then(|p| p.extract.clone()),
+    };
+    let jq = match string("jq")? {
+        Some(filter) if filter.len() > MAX_FILTER_BYTES => {
+            return Err(format!("\"jq\" is longer than {MAX_FILTER_BYTES} bytes"));
+        }
+        Some(filter) => Some(filter),
+        None => preset.and_then(|p| p.jq.clone()),
     };
 
     let mut headers = HeaderMap::new();
@@ -330,6 +453,9 @@ fn validate(method: Method, args: &Value, limits: &Limits) -> Result<Args, Strin
         Some(Some("text")) => true,
         _ => return Err("\"format\" must be \"raw\" or \"text\"".into()),
     };
+    if text_format && (extract.is_some() || jq.is_some()) {
+        return Err("format=\"text\" cannot be combined with \"extract\" or \"jq\"".into());
+    }
     let max_length = match args.get("max_length") {
         None => limits.default_output_chars,
         Some(v) => match v.as_u64() {
@@ -349,7 +475,7 @@ fn validate(method: Method, args: &Value, limits: &Limits) -> Result<Args, Strin
     let include_headers = flag("include_headers", false)?;
     let follow_redirects = method == Method::Get && flag("follow_redirects", true)?;
 
-    Ok(Args { url, headers, body, text_format, max_length, offset, include_headers, follow_redirects })
+    Ok(Args { url, headers, body, text_format, max_length, offset, include_headers, follow_redirects, extract, jq })
 }
 
 fn media_type(content_type: Option<&str>) -> String {
@@ -426,7 +552,78 @@ fn header_text(value: &HeaderValue) -> String {
     String::from_utf8_lossy(value.as_bytes()).into_owned()
 }
 
-fn format_response(response: &FetchResponse, args: &Args, limits: &Limits) -> String {
+/// The result of `extract` / `jq`: the JSON text to show and notes about it.
+struct Processed {
+    text: String,
+    notes: Vec<String>,
+}
+
+fn is_json_type(content_type: Option<&str>) -> bool {
+    let media = media_type(content_type);
+    media.ends_with("/json") || media.ends_with("+json")
+}
+
+/// Turns the response body into JSON: extracted from HTML, or the body itself.
+/// CPU-bound, so it runs on the blocking pool.
+fn parse_body(
+    body: Vec<u8>,
+    content_type: Option<String>,
+    how: Option<Extract>,
+) -> Result<(Value, Vec<String>), String> {
+    let content_type = content_type.as_deref();
+    let text = decode_text(&body, content_type);
+    if let Some(how) = &how {
+        let found = extract(&text, how)?;
+        return Ok((found.value, found.notes));
+    }
+    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+        Ok(value) => Ok((value, Vec::new())),
+        Err(e) if is_json_type(content_type) => Err(format!("the response body is not valid JSON: {e}")),
+        Err(_) => {
+            let media = media_type(content_type);
+            let shown = if media.is_empty() { "unknown" } else { media.as_str() };
+            let hint = if is_html(content_type, &text) {
+                "; for an HTML page, add extract=\"next_data\", \"json_ld\" or \"script:<css selector>\""
+            } else {
+                ""
+            };
+            Err(format!("the response is not JSON (content-type {shown}), so jq cannot be applied{hint}"))
+        }
+    }
+}
+
+async fn process(response: &FetchResponse, args: &Args, ctx: &ToolContext<'_>) -> Result<Processed, String> {
+    let limits = &ctx.config.limits;
+    if response.truncated {
+        return Err(format!(
+            "the response is larger than the server's download limit of {} bytes (max_download_bytes), \
+             so its JSON cannot be parsed",
+            limits.max_download_bytes
+        ));
+    }
+    if response.body.is_empty() {
+        return Err("the response body is empty".into());
+    }
+    let content_type = response.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let (body, extract) = (response.body.clone(), args.extract.clone());
+    let (value, notes) = tokio::task::spawn_blocking(move || parse_body(body, content_type, extract))
+        .await
+        .map_err(|e| format!("internal error while parsing the response: {e}"))??;
+    let text = match &args.jq {
+        Some(filter) => {
+            let input = serde_json::to_vec(&value).map_err(|e| format!("cannot serialize JSON: {e}"))?;
+            drop(value);
+            ctx.jq.run(filter, input).await?
+        }
+        None => tokio::task::spawn_blocking(move || serde_json::to_string_pretty(&value))
+            .await
+            .map_err(|e| format!("internal error while formatting JSON: {e}"))?
+            .map_err(|e| format!("cannot serialize JSON: {e}"))?,
+    };
+    Ok(Processed { text, notes })
+}
+
+fn format_response(response: &FetchResponse, args: &Args, limits: &Limits, processed: Option<Processed>) -> String {
     let mut lines = vec![
         format!("HTTP {} {}", response.status.as_u16(), response.status.canonical_reason().unwrap_or(""))
             .trim_end()
@@ -440,6 +637,8 @@ fn format_response(response: &FetchResponse, args: &Args, limits: &Limits) -> St
         for (name, value) in &response.headers {
             lines.push(format!("{name}: {}", header_text(value)));
         }
+    } else if processed.is_some() {
+        // The body's headers (e.g. content-type: text/html) don't describe the JSON shown.
     } else {
         for name in SUMMARY_HEADERS {
             let values: Vec<String> = response.headers.get_all(name).iter().map(header_text).collect();
@@ -452,7 +651,10 @@ fn format_response(response: &FetchResponse, args: &Args, limits: &Limits) -> St
     let mut notes = Vec::new();
     let content_type = response.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let mut text = String::new();
-    if !response.body.is_empty() {
+    if let Some(processed) = processed {
+        text = processed.text;
+        notes = processed.notes;
+    } else if !response.body.is_empty() {
         if is_textual(content_type, &response.body) {
             text = decode_text(&response.body, content_type);
             if args.text_format && is_html(content_type, &text) {
@@ -462,7 +664,7 @@ fn format_response(response: &FetchResponse, args: &Args, limits: &Limits) -> St
             notes.push(format!("binary body of {} bytes not shown", response.body.len()));
         }
     }
-    if response.truncated {
+    if response.truncated && !args.structured() {
         notes.push(format!(
             "download stopped at the server limit of {} bytes, so the body is incomplete",
             limits.max_download_bytes
@@ -477,7 +679,7 @@ fn format_response(response: &FetchResponse, args: &Args, limits: &Limits) -> St
         let more = if end < total { format!("; call again with offset={end} to read more") } else { String::new() };
         notes.push(format!("showing characters {start}-{end} of {total}{more}"));
     }
-    if response.body.is_empty() {
+    if response.body.is_empty() && !args.structured() {
         notes.push("empty body".into());
     }
 
@@ -507,7 +709,7 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
         });
     }
     let method = method_for_tool(name).filter(|m| ctx.policy.allows(*m))?;
-    let args = match validate(method, args, &ctx.config.limits) {
+    let args = match validate(method, args, ctx.policy, ctx.config) {
         Ok(args) => args,
         Err(message) => return Some(tool_error(format!("Invalid arguments: {message}"))),
     };
@@ -544,7 +746,35 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
                 "bytes": response.body.len(),
                 "ms": ms,
             }));
-            json!({"content": [{"type": "text", "text": format_response(&response, &args, &ctx.config.limits)}]})
+            let processed = if args.structured() {
+                let started = Instant::now();
+                let result = process(&response, &args, ctx).await;
+                let ms = started.elapsed().as_millis() as u64;
+                match result {
+                    Ok(processed) => {
+                        (ctx.log)(
+                            json!({"event": "processed", "client": ctx.client_name, "url": log_url(&url), "chars": processed.text.len(), "ms": ms}),
+                        );
+                        Some(processed)
+                    }
+                    Err(error) => {
+                        (ctx.log)(
+                            json!({"event": "processing_failed", "client": ctx.client_name, "url": log_url(&url), "error": error, "ms": ms}),
+                        );
+                        let status = response.status;
+                        let reason = status.canonical_reason().unwrap_or("");
+                        let context = if status.is_success() {
+                            String::new()
+                        } else {
+                            format!(" (HTTP {} {reason})", status.as_u16())
+                        };
+                        return Some(tool_error(format!("Extraction failed{context}: {error}")));
+                    }
+                }
+            } else {
+                None
+            };
+            json!({"content": [{"type": "text", "text": format_response(&response, &args, &ctx.config.limits, processed)}]})
         }
         Err(FetchError::Denied(reason)) => {
             (ctx.log)(

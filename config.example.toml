@@ -27,6 +27,9 @@ max_request_body_bytes = 1000000
 max_redirects = 5               # GET only
 default_output_chars = 40000    # default max_length of a tool result
 max_output_chars = 200000       # largest max_length the model may ask for
+jq_timeout_ms = 2000            # wall-clock limit of one http_get jq filter
+jq_max_memory_bytes = 268435456 # address-space limit of the jq worker process
+max_concurrent_jq = 2           # jq workers running at once
 
 # One [[clients]] entry per token. A method with no patterns is disabled and its
 # tool isn't listed. Patterns: "https://example.com/page", "https://example.com/api/*",
@@ -39,3 +42,11 @@ token_sha256 = "REPLACE_WITH_token_sha256_FROM_gen-token"
 GET = ["https://example.com/status/*"]
 POST = []
 PUT = []
+
+# Saved http_get arguments, used as http_get(preset="<name>"). Explicit arguments
+# override these. The URL must still pass the client's GET allowlist.
+# [presets.example_jobs]
+# description = "Job postings on example.com"
+# url = "https://example.com/jobs"
+# extract = "json_ld"
+# jq = '[.[] | select(."@type" == "JobPosting") | {title, datePosted}]'
