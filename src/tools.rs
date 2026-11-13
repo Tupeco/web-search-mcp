@@ -689,6 +689,32 @@ fn format_response(response: &FetchResponse, args: &Args, limits: &Limits, proce
     lines.join("\n").trim_end().to_owned()
 }
 
+/// A fixed category for an extract/jq error message. The messages themselves stay
+/// out of the log: jq errors quote the value they failed on and the worker's
+/// stderr can carry `debug` output, both of which are fetched page data.
+fn error_kind(message: &str) -> &'static str {
+    const KINDS: [(&str, &str); 17] = [
+        ("time limit", "jq_timeout"),
+        ("memory limit", "jq_memory"),
+        ("recursion too deep", "jq_recursion"),
+        ("jq output exceeds", "jq_output_limit"),
+        ("server is busy", "jq_busy"),
+        ("jq syntax error", "jq_compile"),
+        ("jq compile error", "jq_compile"),
+        ("module loading not supported", "jq_compile"),
+        ("jq error", "jq_runtime"),
+        ("jq worker", "jq_worker"),
+        ("download limit", "body_too_large"),
+        ("not found", "extract_not_found"),
+        ("is empty", "empty"),
+        ("not JSON", "not_json"),
+        ("valid JSON", "invalid_json"),
+        ("CSS selector", "bad_selector"),
+        ("cannot parse the HTML", "html_parse"),
+    ];
+    KINDS.iter().find(|(needle, _)| message.contains(needle)).map_or("other", |(_, kind)| kind)
+}
+
 fn tool_error(message: String) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})
 }
@@ -759,7 +785,7 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
                     }
                     Err(error) => {
                         (ctx.log)(
-                            json!({"event": "processing_failed", "client": ctx.client_name, "url": log_url(&url), "error": error, "ms": ms}),
+                            json!({"event": "processing_failed", "client": ctx.client_name, "url": log_url(&url), "error_kind": error_kind(&error), "ms": ms}),
                         );
                         let status = response.status;
                         let reason = status.canonical_reason().unwrap_or("");
@@ -789,4 +815,27 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
             tool_error(format!("Request failed: {error}"))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_kind;
+
+    #[test]
+    fn error_kinds_hide_the_message() {
+        let secret = r#"{"agent": {"email": "someone@example.com"}}"#;
+        assert_eq!(error_kind(&format!("jq error: cannot index {secret} with \"x\"")), "jq_runtime");
+        assert_eq!(error_kind("jq syntax error: expected term at offset 2"), "jq_compile");
+        assert_eq!(error_kind("cannot import \"x\": module loading not supported"), "jq_compile");
+        assert_eq!(error_kind("jq filter stopped: exceeded the time limit of 2000 ms"), "jq_timeout");
+        assert_eq!(error_kind("jq filter stopped: exceeded the memory limit of 256 MB"), "jq_memory");
+        assert_eq!(error_kind(&format!("jq worker aborted: {secret}")), "jq_worker");
+        assert_eq!(error_kind("not found: the page has no <script id=\"__NEXT_DATA__\">"), "extract_not_found");
+        assert_eq!(
+            error_kind("the response is not JSON (content-type text/html), so jq cannot be applied"),
+            "not_json"
+        );
+        assert_eq!(error_kind("the response body is not valid JSON: EOF"), "invalid_json");
+        assert_eq!(error_kind("something new"), "other");
+    }
 }
