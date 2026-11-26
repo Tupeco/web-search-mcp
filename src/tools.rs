@@ -513,8 +513,9 @@ fn is_html(content_type: Option<&str>, text: &str) -> bool {
         return media == "text/html" || media == "application/xhtml+xml";
     }
     let start = text.trim_start();
-    let head = start[..start.len().min(15)].to_ascii_lowercase();
-    head.starts_with("<!doctype html") || head.starts_with("<html")
+    // Bytes, not a str slice: byte 15 can fall inside a multi-byte character.
+    let head = start.as_bytes()[..start.len().min(15)].to_ascii_lowercase();
+    head.starts_with(b"<!doctype html") || head.starts_with(b"<html")
 }
 
 fn charset_label(content_type: Option<&str>, body: &[u8]) -> Option<String> {
@@ -744,9 +745,9 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
     let url = match parse_target_url(&args.url) {
         Ok(url) => url,
         Err(reason) => {
-            let shown: String = args.url.chars().take(200).collect();
+            // The raw URL may hold credentials ("user:pw@") or keys; log neither it nor the message quoting it.
             (ctx.log)(
-                json!({"event": "denied", "client": ctx.client_name, "method": method.as_str(), "url": shown, "reason": reason}),
+                json!({"event": "denied", "client": ctx.client_name, "method": method.as_str(), "reason": "bad_url"}),
             );
             return Some(tool_error(format!("Denied: {reason}")));
         }
@@ -802,9 +803,10 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
             };
             json!({"content": [{"type": "text", "text": format_response(&response, &args, &ctx.config.limits, processed)}]})
         }
-        Err(FetchError::Denied(reason)) => {
+        Err(FetchError::Denied(kind, reason)) => {
+            // The message quotes full URLs, query strings included, so the log gets only its kind.
             (ctx.log)(
-                json!({"event": "denied", "client": ctx.client_name, "method": method.as_str(), "url": log_url(&url), "reason": reason}),
+                json!({"event": "denied", "client": ctx.client_name, "method": method.as_str(), "url": log_url(&url), "reason": kind}),
             );
             tool_error(format!("Denied: {reason}"))
         }
@@ -819,7 +821,15 @@ pub async fn call_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::error_kind;
+    use super::{error_kind, is_html};
+
+    #[test]
+    fn sniffs_html_without_splitting_characters() {
+        // Byte 15 falls inside the first "ä".
+        assert!(!is_html(None, "Hello wörld, ääni"));
+        assert!(is_html(None, "  <!DOCTYPE html><p>ä</p>"));
+        assert!(is_html(None, "<HTML>"));
+    }
 
     #[test]
     fn error_kinds_hide_the_message() {

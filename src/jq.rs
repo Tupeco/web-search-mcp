@@ -263,10 +263,6 @@ impl JqRunner {
         JqRunner { exe, limits, slots }
     }
 
-    pub fn limits(&self) -> &JqLimits {
-        &self.limits
-    }
-
     /// Runs `filter` on the JSON text `input` and returns the pretty-printed outputs.
     pub async fn run(&self, filter: &str, input: Vec<u8>) -> Result<String, String> {
         let timeout = self.limits.timeout;

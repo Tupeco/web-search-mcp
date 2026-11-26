@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, get};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use web_search_mcp::config::{Config, hash_token, to_hex};
 use web_search_mcp::{log, server};
 
@@ -732,4 +732,62 @@ async fn runaway_jq_filters_are_stopped_without_blocking_the_server() {
     assert!(text.contains("memory limit") || text.contains("time limit"), "{text}");
     let (text, _) = call_result(&env.mcp, json!({"url": url, "jq": ".items | length"})).await;
     assert!(text.ends_with("\n2"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// secrets: log contents and redirects
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn secrets_in_urls_stay_out_of_the_log() {
+    let env = env();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logger: log::Logger = Arc::new({
+        let lines = lines.clone();
+        move |entry: Value| lines.lock().unwrap().push(entry.to_string())
+    });
+    let config = Config::from_toml(&config_toml(&env.target, "")).unwrap();
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_web-search-mcp"));
+    let mcp = format!("{}/mcp", serve(server::router_with_jq_worker(config, logger, worker).unwrap()).await);
+
+    // Not allowlisted, embedded credentials, and a network failure (nothing listens on port 1).
+    for (url, token) in [
+        ("https://other.example/x?api_key=SECRET", TOKEN),
+        ("https://user:SECRET@other.example/x", TOKEN),
+        ("http://127.0.0.1:1/x?api_key=SECRET", GET_ONLY_TOKEN),
+    ] {
+        let body = call(&mcp, "http_get", json!({"url": url}), token, &[]).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+    }
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("SECRET")), "{lines:?}");
+    assert!(lines[0].contains(r#""reason":"not_allowlisted""#), "{lines:?}");
+    assert!(lines[1].contains(r#""reason":"bad_url""#), "{lines:?}");
+    assert!(lines[2].contains(r#""event":"failed""#), "{lines:?}");
+}
+
+#[tokio::test]
+async fn redirects_to_another_origin_drop_credentials() {
+    let env = env();
+    let elsewhere = format!("{}/echo", env.target);
+    // A second server: its redirect to the target crosses origins (another port).
+    let site = serve(
+        Router::new()
+            .route("/echo", any(echo))
+            .route("/same", get(|| async { Redirect::to("/echo") }))
+            .route("/cross", get(move || std::future::ready(Redirect::to(&elsewhere)))),
+    )
+    .await;
+    let headers = json!({"Authorization": "Bearer t", "Cookie": "s=1", "X-Other": "kept"});
+    for (path, credentials_kept) in [("/same", true), ("/cross", false)] {
+        let args = json!({"url": format!("{site}{path}"), "headers": headers});
+        let body = call(&env.mcp, "http_get", args, GET_ONLY_TOKEN, &[]).await;
+        let text = body["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no text in {body}"));
+        let (_, json) = text.split_once("\n\n").unwrap_or_else(|| panic!("no body in {text:?}"));
+        let echoed = &serde_json::from_str::<Value>(json).unwrap()["headers"];
+        assert_eq!(echoed["authorization"].is_string(), credentials_kept, "{path}: {text}");
+        assert_eq!(echoed["cookie"].is_string(), credentials_kept, "{path}: {text}");
+        assert_eq!(echoed["x-other"], "kept", "{path}: {text}");
+    }
 }

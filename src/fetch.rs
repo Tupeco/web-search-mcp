@@ -12,8 +12,8 @@ use std::time::Duration;
 use url::{Host, Url};
 
 pub enum FetchError {
-    /// Refused by the allowlist or the private-network guard.
-    Denied(String),
+    /// Refused by the allowlist or the private-network guard: (kind for the log, message).
+    Denied(&'static str, String),
     /// The request was attempted and failed.
     Failed(String),
 }
@@ -110,10 +110,13 @@ impl Fetcher {
             _ => return Ok(()), // domain names are checked by the resolver
         };
         if self.guard_private && !is_public(ip) {
-            return Err(FetchError::Denied(format!(
-                "{} is a non-public address; requests to private networks are disabled on this server",
-                url.host_str().unwrap_or_default()
-            )));
+            return Err(FetchError::Denied(
+                "private_address",
+                format!(
+                    "{} is a non-public address; requests to private networks are disabled on this server",
+                    url.host_str().unwrap_or_default()
+                ),
+            ));
         }
         Ok(())
     }
@@ -123,11 +126,11 @@ impl Fetcher {
         let mut redirects = 0;
         let mut redirected_from: Option<Url> = None;
         loop {
-            policy.check(method, &url).map_err(|reason| {
-                FetchError::Denied(match &redirected_from {
-                    Some(from) => format!("redirect from {from} was blocked: {reason}"),
-                    None => reason,
-                })
+            policy.check(method, &url).map_err(|reason| match &redirected_from {
+                Some(from) => {
+                    FetchError::Denied("redirect_blocked", format!("redirect from {from} was blocked: {reason}"))
+                }
+                None => FetchError::Denied("not_allowlisted", reason),
             })?;
             self.check_host(&url)?;
 
@@ -136,8 +139,9 @@ impl Fetcher {
                 builder = builder.body(body.clone());
             }
             let mut response = builder.send().await.map_err(|e| match blocked_address(&e) {
-                Some(reason) => FetchError::Denied(reason),
-                None => FetchError::Failed(describe(&e)),
+                Some(reason) => FetchError::Denied("private_address", reason),
+                // reqwest's message ends with the URL, query string and all; it ends up in the log.
+                None => FetchError::Failed(describe(&e.without_url())),
             })?;
 
             let status = response.status();
@@ -152,7 +156,10 @@ impl Fetcher {
                         .map_err(|e| e.to_string())
                         .and_then(|joined| parse_target_url(joined.as_str()))
                         .map_err(|e| {
-                            FetchError::Denied(format!("redirect from {url} to {location} was blocked: {e}"))
+                            FetchError::Denied(
+                                "redirect_blocked",
+                                format!("redirect from {url} to {location} was blocked: {e}"),
+                            )
                         })?;
                     if next.origin() != url.origin() {
                         for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
@@ -167,11 +174,9 @@ impl Fetcher {
 
             let mut collected = Vec::new();
             let mut truncated = false;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| FetchError::Failed(format!("error reading the response body: {}", describe(&e))))?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                FetchError::Failed(format!("error reading the response body: {}", describe(&e.without_url())))
+            })? {
                 let room = self.max_download_bytes - collected.len();
                 if chunk.len() > room {
                     collected.extend_from_slice(&chunk[..room]);
