@@ -6,6 +6,7 @@ use crate::fetch::Fetcher;
 use crate::jq::{JqLimits, JqRunner};
 use crate::log::Logger;
 use crate::mcp::{SUPPORTED_PROTOCOL_VERSIONS, handle_message, rpc_error};
+use crate::oauth;
 use crate::policy::{Policy, parse_client_rules};
 use crate::tools::ToolContext;
 use axum::Router;
@@ -23,6 +24,8 @@ struct App {
     fetcher: Fetcher,
     jq: JqRunner,
     log: Logger,
+    /// Talks to the OAuth identity provider; unlike `fetcher`, not limited to public networks.
+    idp: reqwest::Client,
 }
 
 /// The running executable, which also serves as the jq worker.
@@ -52,7 +55,12 @@ pub fn router_with_jq_worker(config: Config, log: Logger, jq_worker: PathBuf) ->
             max_concurrent: limits.max_concurrent_jq,
         },
     );
-    let app = Arc::new(App { config, fetcher, jq, log });
+    let idp = reqwest::Client::builder()
+        .timeout(Duration::from_millis(config.limits.timeout_ms))
+        .user_agent(config.user_agent.clone())
+        .build()
+        .map_err(|e| format!("cannot create HTTP client: {e}"))?;
+    let app = Arc::new(App { config, fetcher, jq, log, idp });
     Ok(Router::new().fallback(handle).with_state(app))
 }
 
@@ -88,9 +96,12 @@ fn authenticate<'a>(config: &'a Config, headers: &HeaderMap, path_token: Option<
     let digest = hash_token(token);
     let mut found = None;
     for client in &config.clients {
-        if constant_time_eq(&digest, &client.token_hash) {
+        if client.token_hash.is_some_and(|hash| constant_time_eq(&digest, &hash)) {
             found = Some(client);
         }
+    }
+    if found.is_none() && !in_url {
+        found = config.oauth.as_ref().and_then(|oauth| oauth::authenticate(config, oauth, token));
     }
     found.map(|client| (client, in_url))
 }
@@ -102,6 +113,9 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
 
     if path == "/healthz" && parts.method == Method::GET {
         return text_response(StatusCode::OK, "ok\n");
+    }
+    if let Some(oauth) = config.oauth.as_ref().filter(|_| oauth::is_oauth_path(path)) {
+        return oauth::handle(config, oauth, &app.idp, &app.log, parts, Body::new(body)).await;
     }
     // "/mcp", or "/mcp/<token>" when tokens in the URL are enabled.
     let path_token = match path.strip_prefix(config.path.as_str()) {
@@ -133,7 +147,8 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
     let Some((client, token_in_url)) = authenticate(config, &parts.headers, path_token) else {
         (app.log)(json!({"event": "rejected", "reason": "missing or unknown token"}));
         let mut response = error_response(StatusCode::UNAUTHORIZED, -32001, "Unauthorized");
-        response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        let challenge = config.oauth.as_ref().map_or(HeaderValue::from_static("Bearer"), oauth::www_authenticate);
+        response.headers_mut().insert(header::WWW_AUTHENTICATE, challenge);
         return response;
     };
 

@@ -16,7 +16,7 @@ Claude's tool permissions work on whole tools: you can't allow a fetch tool for 
 A tool call goes through these checks in order:
 
 1. **Connector permissions:** each tool can be allowed, made to need approval, or blocked in Claude's connector settings.
-2. **Token:** the server only answers clients that send `Authorization: Bearer <token>` with a token listed in `config.toml`.
+2. **Token:** the server only answers clients that send `Authorization: Bearer <token>`, with either a token listed in `config.toml` or an OAuth access token issued to a listed user (see [Sign-in with OpenID Connect](#sign-in-with-openid-connect)). Either one picks the `[[clients]]` entry whose allowlists apply.
 3. **Server allowlist:** the patterns configured for that token and method.
 4. **Client allowlist (optional):** patterns in the connector URL (`allow_get=…`) or in `X-Allow-*` headers. These can only narrow the server allowlist, never widen it.
 5. **Network guard:** the resolved IP address must be public, unless `allow_private_networks` is set.
@@ -78,6 +78,8 @@ To see the lists in effect, ask Claude to run the `allowlist_info` tool. It show
 
    If your dialog has no **Request headers** section (the feature is in beta), set `allow_token_in_url = true` and use `https://<host>/web-search/mcp/<TOKEN>` as the URL instead. Also uncomment `access_log off` in the nginx snippet, because the URL then carries the token.
 
+To use OAuth sign-in instead of the request header, see [Sign-in with OpenID Connect](#sign-in-with-openid-connect).
+
 The server logs one JSON line per event to stdout (`docker logs web-search-mcp`). For each request it logs the client name, method, URL without its query string, status, size and duration. It also logs denials with their reason, and rejected connections (an unknown token or a disallowed `Origin`). It never logs request or response bodies, headers, query strings or tokens.
 
 ## Configuration
@@ -101,7 +103,41 @@ The server logs one JSON line per event to stdout (`docker logs web-search-mcp`)
 | `[limits] jq_max_memory_bytes` | `268435456` | Address-space limit of the jq worker process (at least 32 MB). |
 | `[limits] max_concurrent_jq` | `2` | jq workers that may run at once. Further filters wait up to `jq_timeout_ms` for a free slot. |
 | `[presets.<name>]` | none | Saved `http_get` arguments: `url` (required), `extract`, `jq` and an optional `description` shown to the model. Names may use letters, digits, `_` and `-`. |
-| `[[clients]]` | (required) | One entry per token: `name`, `token_sha256`, and an `[clients.allow]` table mapping `GET`, `POST`, `PUT`, `PATCH`, `DELETE` to lists of URL patterns. A method with no patterns is disabled. |
+| `[oauth]` | none | Sign-in through an OpenID Connect provider: `public_url`, `issuer`, `client_id`, `client_secret`, `signing_secret` and optional `redirect_uris`. See [Sign-in with OpenID Connect](#sign-in-with-openid-connect). |
+| `[[clients]]` | (required) | One entry per token or group of users: `name`, `token_sha256` and/or `users` (emails that may sign in through `[oauth]`), and an `[clients.allow]` table mapping `GET`, `POST`, `PUT`, `PATCH`, `DELETE` to lists of URL patterns. A method with no patterns is disabled. |
+
+### Sign-in with OpenID Connect
+
+For clients that sign in with OAuth, such as a Claude connector set to **Sign in**, the server acts as a small OAuth authorization server. It hands the login itself to an OpenID Connect provider (Google, Keycloak, Authentik, Auth0, …) and lets in only the users listed in the config:
+
+1. At the provider, register a web application with the redirect URI `https://<host>/web-search/oauth/callback`. Note its client ID and secret.
+2. Add the `[oauth]` section and list the users on a client. Each user signs in with that client's allowlists:
+
+   ```toml
+   [oauth]
+   public_url = "https://<host>/web-search"  # external URL of the server, without /mcp
+   issuer = "https://accounts.google.com"
+   client_id = "…"
+   client_secret = "…"
+   signing_secret = "…"  # 32+ random characters, such as a token from `gen-token`
+
+   [[clients]]
+   name = "scheduled-job"
+   users = ["you@example.com"]
+   [clients.allow]
+   GET = ["https://example.com/status/*"]
+   ```
+
+3. Add the two extra locations from [`deploy/nginx.conf`](deploy/nginx.conf). The browser of the person signing in opens `/oauth/authorize` and `/oauth/callback`, so these can't sit behind the Anthropic IP allowlist.
+4. In Claude, add the connector with the URL `https://<host>/web-search/mcp` and leave authentication at **Sign in**, with the OAuth client ID and secret empty. Claude registers itself and sends you through the provider's login.
+
+How it works:
+
+- **Allowed users:** the provider must report the email as verified (`email_verified`). It's compared case-insensitively with the `users` lists, and an email may appear in only one client.
+- **Tokens:** access tokens last an hour and refresh tokens 90 days. Each refresh issues a new refresh token, so a job that runs at least every 90 days stays signed in. Tokens are signed with `signing_secret` and stored nowhere, so restarts don't sign anyone out.
+- **Revoking access:** remove the user from `users`. Their tokens stop working at once. Changing `signing_secret` signs everyone out.
+- **Redirects:** only `redirect_uris` may receive codes. The default is Claude's two callback URLs. For other clients, such as Claude Code, add their callback URLs.
+- **Header tokens keep working:** a client can have both `token_sha256` and `users`.
 
 ### URL patterns
 
@@ -194,6 +230,7 @@ The result starts with the status line and the key headers, followed by the body
 ## Security notes
 
 - **Tokens:** they are 256-bit random values, and only their SHA-256 is stored. Use a separate token for each job.
+- **OAuth:** `signing_secret` can create a valid token for any listed user, so keep it as secret as the provider's `client_secret`. Authorization codes expire after 2 minutes and need the PKCE verifier, but aren't single-use, because the server keeps no state.
 - **Network guard:** the private-network check runs on the resolved IP address, and the connection goes to that same address, so DNS rebinding can't get around it. IPv4-mapped, NAT64 and 6to4 forms of private IPv4 addresses are blocked too. Environment proxy settings are ignored.
 - **Not a filter for content:** an allowed page can still contain text that tries to steer the model (prompt injection). Keep POST, PUT, PATCH and DELETE allowlists as narrow as the job allows.
 - **jq filters:** run in a sandboxed child process; see [Structured data](#structured-data-extract-jq-and-preset-http_get).

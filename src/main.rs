@@ -77,6 +77,7 @@ async fn run(args: Vec<String>) -> ExitCode {
         "clients": config.clients.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         "allow_private_networks": config.allow_private_networks,
         "allow_token_in_url": config.allow_token_in_url,
+        "oauth_issuer": config.oauth.as_ref().map(|o| o.issuer.as_str()),
         "presets": config.presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
     });
     let app = match server::router(config, logger.clone()) {

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 encoding_rs = "0.8"
+hmac = "0.13"
 jaq-core = "3"
 jaq-json = "2"
 jaq-std = "3"

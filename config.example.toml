@@ -43,6 +43,19 @@ GET = ["https://example.com/status/*"]
 POST = []
 PUT = []
 
+# Sign-in through an OpenID Connect provider (Google, Keycloak, Authentik, ...),
+# for clients that use OAuth, such as a Claude connector with "Sign in". A client
+# entry may then list `users` (verified emails) instead of, or next to, token_sha256:
+#   users = ["you@example.com"]
+# Register an app at the provider with the redirect URI <public_url>/oauth/callback.
+# [oauth]
+# public_url = "https://mcp.example.com/web-search"  # external URL of this server, without /mcp
+# issuer = "https://accounts.google.com"
+# client_id = "..."
+# client_secret = "..."
+# signing_secret = "..."  # 32+ random characters, e.g. a `gen-token` token; changing it signs everyone out
+# redirect_uris = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"]
+
 # Saved http_get arguments, used as http_get(preset="<name>"). Explicit arguments
 # override these. The URL must still pass the client's GET allowlist.
 # [presets.example_jobs]

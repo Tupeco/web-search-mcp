@@ -791,3 +791,182 @@ async fn redirects_to_another_origin_drop_credentials() {
         assert_eq!(echoed["x-other"], "kept", "{path}: {text}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// OAuth sign-in through an upstream OIDC provider
+// ---------------------------------------------------------------------------
+
+const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
+
+/// A fake provider: the code becomes the access token, and the access token names the user.
+async fn start_idp() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let doc = json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "userinfo_endpoint": format!("{base}/userinfo"),
+    });
+    let app = Router::new()
+        .route("/.well-known/openid-configuration", get(move || async move { json_reply(doc) }))
+        .route(
+            "/token",
+            axum::routing::post(|body: String| async move {
+                let form: std::collections::HashMap<String, String> =
+                    url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+                assert_eq!(form["client_secret"], "idp-secret");
+                json_reply(json!({"access_token": form["code"], "token_type": "Bearer"}))
+            }),
+        )
+        .route(
+            "/userinfo",
+            get(|headers: axum::http::HeaderMap| async move {
+                let user = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_owned();
+                json_reply(json!({"email": format!("{user}@Example.com"), "email_verified": user != "mallory"}))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+fn json_reply(value: Value) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], value.to_string()).into_response()
+}
+
+async fn get_json(url: String) -> Value {
+    serde_json::from_str(&reqwest::get(url).await.unwrap().text().await.unwrap()).unwrap()
+}
+
+fn with_query(url: String, pairs: &[(&str, &str)]) -> String {
+    let mut url = url::Url::parse(&url).unwrap();
+    url.query_pairs_mut().extend_pairs(pairs);
+    url.into()
+}
+
+fn query_param(location: &str, key: &str) -> String {
+    let url = url::Url::parse(location).unwrap();
+    url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn oauth_sign_in_maps_allowed_users_to_clients() {
+    let env = env();
+    let idp = start_idp().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let oauth = format!(
+        "[oauth]\npublic_url = \"{base}\"\nissuer = \"{idp}\"\nclient_id = \"idp-client\"\n\
+         client_secret = \"idp-secret\"\nsigning_secret = \"0123456789abcdef0123456789abcdef\"\n"
+    );
+    let toml = config_toml(&env.target, &oauth)
+        .replace("name = \"full\"\n", "name = \"full\"\nusers = [\"alice@example.com\"]\n");
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_web-search-mcp"));
+    let app = server::router_with_jq_worker(Config::from_toml(&toml).unwrap(), log::null_logger(), worker).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mcp = format!("{base}/mcp");
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+
+    // Discovery: 401 -> protected resource metadata -> authorization server metadata.
+    let unauthorized = rpc_with(&mcp, "tools/list", json!({}), None, &[]).await;
+    assert_eq!(
+        unauthorized.headers["www-authenticate"],
+        format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"").as_str()
+    );
+    let prm = get_json(format!("{base}/.well-known/oauth-protected-resource")).await;
+    assert_eq!(prm["resource"], mcp.as_str());
+    let asm = get_json(format!("{base}/.well-known/oauth-authorization-server")).await;
+    assert_eq!(asm["token_endpoint"], format!("{base}/oauth/token").as_str());
+
+    let register = |uri: &str| {
+        http.post(format!("{base}/oauth/register")).body(json!({"redirect_uris": [uri]}).to_string()).send()
+    };
+    assert_eq!(register(CLAUDE_CALLBACK).await.unwrap().status(), StatusCode::CREATED);
+    assert_eq!(register("https://evil.example/cb").await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+    // Signs in through the provider and returns the code Claude would get.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let sign_in = async |user: &str, redirect_uri: &str| {
+        let authorize = http
+            .get(with_query(
+                format!("{base}/oauth/authorize"),
+                &[
+                    ("response_type", "code"),
+                    ("client_id", "mcp-client"),
+                    ("redirect_uri", redirect_uri),
+                    ("state", "claude-state"),
+                    ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+                    ("code_challenge_method", "S256"),
+                ],
+            ))
+            .send()
+            .await
+            .unwrap();
+        if authorize.status() != StatusCode::FOUND {
+            return Err(authorize.status());
+        }
+        let upstream = authorize.headers()["location"].to_str().unwrap().to_owned();
+        assert!(upstream.starts_with(&format!("{idp}/authorize?")));
+        assert_eq!(query_param(&upstream, "redirect_uri"), format!("{base}/oauth/callback"));
+        let callback = http
+            .get(with_query(
+                format!("{base}/oauth/callback"),
+                &[("code", user), ("state", &query_param(&upstream, "state"))],
+            ))
+            .send()
+            .await
+            .unwrap();
+        if callback.status() != StatusCode::FOUND {
+            return Err(callback.status());
+        }
+        let back = callback.headers()["location"].to_str().unwrap().to_owned();
+        assert!(back.starts_with(CLAUDE_CALLBACK));
+        assert_eq!(query_param(&back, "state"), "claude-state");
+        Ok(query_param(&back, "code"))
+    };
+    let token = async |form: &[(&str, &str)]| {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let response = http
+            .post(format!("{base}/oauth/token"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), serde_json::from_str::<Value>(&response.text().await.unwrap()).unwrap())
+    };
+
+    assert_eq!(sign_in("alice", "https://evil.example/cb").await, Err(StatusCode::BAD_REQUEST));
+    assert_eq!(sign_in("bob", CLAUDE_CALLBACK).await, Err(StatusCode::FORBIDDEN));
+    assert_eq!(sign_in("mallory", CLAUDE_CALLBACK).await, Err(StatusCode::BAD_GATEWAY));
+
+    let code = sign_in("alice", CLAUDE_CALLBACK).await.unwrap();
+    let exchange = |verifier: &'static str| {
+        let code = code.clone();
+        async move {
+            token(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", CLAUDE_CALLBACK),
+                ("code_verifier", verifier),
+            ])
+            .await
+        }
+    };
+    assert_eq!(exchange("wrong-verifier").await.1["error"], "invalid_grant");
+    let (status, tokens) = exchange(verifier).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap();
+    // Alice signs in as the "full" client, with its allowlist.
+    assert_eq!(tool_names(&mcp, access, &[]).await, ["http_get", "http_post", "http_put", "allowlist_info"]);
+    // The header token keeps working next to OAuth.
+    assert_eq!(tool_names(&mcp, GET_ONLY_TOKEN, &[]).await, ["http_get", "allowlist_info"]);
+
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let (status, renewed) = token(&[("grant_type", "refresh_token"), ("refresh_token", refresh)]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tool_names(&mcp, renewed["access_token"].as_str().unwrap(), &[]).await.len(), 4);
+    // A refresh token isn't an access token, and vice versa.
+    assert_eq!(rpc_with(&mcp, "tools/list", json!({}), Some(refresh), &[]).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(token(&[("grant_type", "refresh_token"), ("refresh_token", access)]).await.1["error"], "invalid_grant");
+}

@@ -9,6 +9,7 @@ pub mod jq;
 pub mod log;
 pub mod mcp;
 pub mod netguard;
+pub mod oauth;
 pub mod policy;
 pub mod server;
 pub mod tools;

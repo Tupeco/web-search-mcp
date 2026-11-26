@@ -34,8 +34,22 @@ pub struct Preset {
 #[derive(Debug)]
 pub struct Client {
     pub name: String,
-    pub token_hash: [u8; 32],
+    pub token_hash: Option<[u8; 32]>,
+    /// Lower-cased emails that may sign in through OAuth as this client.
+    pub users: Vec<String>,
     pub rules: Arc<RuleSet>,
+}
+
+/// Sign-in through an upstream OpenID Connect provider (see oauth.rs).
+#[derive(Debug)]
+pub struct OAuth {
+    /// External base URL of the server, without a trailing slash.
+    pub public_url: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub signing_key: Vec<u8>,
+    pub redirect_uris: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -50,6 +64,7 @@ pub struct Config {
     pub limits: Limits,
     pub clients: Vec<Client>,
     pub presets: Vec<Preset>,
+    pub oauth: Option<OAuth>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +86,18 @@ struct RawConfig {
     clients: Vec<RawClient>,
     #[serde(default)]
     presets: BTreeMap<String, RawPreset>,
+    oauth: Option<RawOAuth>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOAuth {
+    public_url: String,
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    signing_secret: String,
+    redirect_uris: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +134,9 @@ struct RawLimits {
 #[serde(deny_unknown_fields)]
 struct RawClient {
     name: String,
-    token_sha256: String,
+    token_sha256: Option<String>,
+    #[serde(default)]
+    users: Vec<String>,
     #[serde(default)]
     allow: BTreeMap<String, Vec<String>>,
 }
@@ -188,6 +217,7 @@ impl Config {
         }
         let mut names = HashSet::new();
         let mut hashes = HashSet::new();
+        let mut emails = HashSet::new();
         let mut clients = Vec::new();
         for (i, c) in raw.clients.into_iter().enumerate() {
             let context = format!("clients[{i}]");
@@ -197,18 +227,33 @@ impl Config {
             if !names.insert(c.name.clone()) {
                 return Err(fail(format!("duplicate client name \"{}\"", c.name)));
             }
-            let token_hash = parse_hex32(&c.token_sha256).ok_or_else(|| {
-                fail(format!(
-                    "{context}.token_sha256 must be a 64-character hex SHA-256 digest (run `web-search-mcp gen-token`)"
-                ))
-            })?;
-            if !hashes.insert(token_hash) {
+            let token_hash = match &c.token_sha256 {
+                None => None,
+                Some(text) => Some(parse_hex32(text).ok_or_else(|| {
+                    fail(format!(
+                        "{context}.token_sha256 must be a 64-character hex SHA-256 digest (run `web-search-mcp gen-token`)"
+                    ))
+                })?),
+            };
+            if token_hash.is_some_and(|hash| !hashes.insert(hash)) {
                 return Err(fail(format!("{context} reuses another client's token")));
+            }
+            if token_hash.is_none() && c.users.is_empty() {
+                return Err(fail(format!("{context} needs token_sha256, users, or both")));
+            }
+            let users: Vec<String> = c.users.iter().map(|u| u.trim().to_lowercase()).collect();
+            for user in &users {
+                if !user.contains('@') {
+                    return Err(fail(format!("{context}.users: {user:?} is not an email address")));
+                }
+                if !emails.insert(user.clone()) {
+                    return Err(fail(format!("user {user:?} is listed in more than one client")));
+                }
             }
             let rules =
                 RuleSet::compile(c.allow.iter().map(|(m, p)| (m.as_str(), p.as_slice())), &format!("{context}.allow"))
                     .map_err(fail)?;
-            clients.push(Client { name: c.name, token_hash, rules: Arc::new(rules) });
+            clients.push(Client { name: c.name, token_hash, users, rules: Arc::new(rules) });
         }
 
         let mut presets = Vec::new();
@@ -226,6 +271,39 @@ impl Config {
             presets.push(Preset { name, description: p.description, url: p.url, extract, jq: p.jq });
         }
 
+        let oauth = match raw.oauth {
+            None if !emails.is_empty() => {
+                return Err(fail("clients with users need an [oauth] section".into()));
+            }
+            None => None,
+            Some(o) => {
+                let public_url = o.public_url.trim_end_matches('/').to_string();
+                for (key, value) in [("public_url", &public_url), ("issuer", &o.issuer)] {
+                    if !url::Url::parse(value).is_ok_and(|u| matches!(u.scheme(), "https" | "http")) {
+                        return Err(fail(format!("oauth.{key} must be an http(s) URL")));
+                    }
+                }
+                if o.signing_secret.len() < 32 {
+                    return Err(fail(
+                        "oauth.signing_secret must be at least 32 characters (run `web-search-mcp gen-token`)".into(),
+                    ));
+                }
+                Some(OAuth {
+                    public_url,
+                    issuer: o.issuer,
+                    client_id: o.client_id,
+                    client_secret: o.client_secret,
+                    signing_key: o.signing_secret.into_bytes(),
+                    redirect_uris: o.redirect_uris.unwrap_or_else(|| {
+                        vec![
+                            "https://claude.ai/api/mcp/auth_callback".into(),
+                            "https://claude.com/api/mcp/auth_callback".into(),
+                        ]
+                    }),
+                })
+            }
+        };
+
         Ok(Config {
             host: raw.listen.host.unwrap_or_else(|| "127.0.0.1".into()),
             port: raw.listen.port.unwrap_or(8787),
@@ -237,6 +315,7 @@ impl Config {
             limits,
             clients,
             presets,
+            oauth,
         })
     }
 }
@@ -274,6 +353,28 @@ mod tests {
         assert!(err(format!("{}{}", client(""), client("").replace("\"c\"", "\"d\""))).contains("reuses another"));
         assert!(err(String::new()).contains("at least one"));
         assert!(err(format!("[limits]\njq_max_memory_bytes = 1000\n{}", client(""))).contains("at least"));
+        assert!(err(client("").replace(&format!("token_sha256 = \"{HASH}\""), "")).contains("needs token_sha256"));
+        assert!(err(client("users = [\"a@example.com\"]")).contains("need an [oauth] section"));
+    }
+
+    #[test]
+    fn oauth_users_are_validated() {
+        let oauth = "[oauth]\npublic_url = \"https://h.example/ws/\"\nissuer = \"https://accounts.example\"\n\
+                     client_id = \"id\"\nclient_secret = \"s\"\nsigning_secret = \"0123456789abcdef0123456789abcdef\"\n";
+        let config = Config::from_toml(&format!("{oauth}{}", client("users = [\" A@Example.com \"]"))).unwrap();
+        assert_eq!(config.clients[0].users, ["a@example.com"]);
+        let o = config.oauth.unwrap();
+        assert_eq!(o.public_url, "https://h.example/ws");
+        assert_eq!(o.redirect_uris.len(), 2);
+        let err = |text: String| Config::from_toml(&text).unwrap_err();
+        assert!(err(format!("{oauth}{}", client("users = [\"nobody\"]"))).contains("not an email"));
+        assert!(err(format!("{}{}", oauth.replace("0123456789abcdef0123", ""), client(""))).contains("signing_secret"));
+        let two = format!(
+            "{oauth}{}{}",
+            client("users = [\"a@x.y\"]"),
+            client("users = [\"A@x.y\"]").replace("\"c\"", "\"d\"")
+        );
+        assert!(err(two.replacen(HASH, &"b".repeat(64), 1)).contains("more than one client"));
     }
 
     #[test]
