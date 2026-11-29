@@ -37,6 +37,7 @@ max_concurrent_jq = 2           # jq workers running at once
 [[clients]]
 name = "scheduled-job"
 token_sha256 = "REPLACE_WITH_token_sha256_FROM_gen-token"
+# users = ["you@example.com"]  # OAuth sign-in, needs [oauth] below; keep it above [clients.allow]
 
 [clients.allow]
 GET = ["https://example.com/status/*"]
@@ -45,11 +46,11 @@ PUT = []
 
 # Sign-in through an OpenID Connect provider (Google, Keycloak, Authentik, ...),
 # for clients that use OAuth, such as a Claude connector with "Sign in". A client
-# entry may then list `users` (verified emails) instead of, or next to, token_sha256:
-#   users = ["you@example.com"]
+# entry may then list `users` (verified emails) instead of, or next to, token_sha256.
 # Register an app at the provider with the redirect URI <public_url>/oauth/callback.
 # [oauth]
 # public_url = "https://mcp.example.com/web-search"  # external URL of this server, without /mcp
+#                                                    # (the proxy must strip a path prefix like /web-search)
 # issuer = "https://accounts.google.com"
 # client_id = "..."
 # client_secret = "..."

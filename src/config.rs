@@ -250,6 +250,11 @@ impl Config {
                     return Err(fail(format!("user {user:?} is listed in more than one client")));
                 }
             }
+            if let Some(key) = ["name", "token_sha256", "users"].into_iter().find(|k| c.allow.contains_key(*k)) {
+                return Err(fail(format!(
+                    "{context}: move `{key}` above [clients.allow]; keys after a table header belong to that table"
+                )));
+            }
             let rules =
                 RuleSet::compile(c.allow.iter().map(|(m, p)| (m.as_str(), p.as_slice())), &format!("{context}.allow"))
                     .map_err(fail)?;
@@ -355,6 +360,7 @@ mod tests {
         assert!(err(format!("[limits]\njq_max_memory_bytes = 1000\n{}", client(""))).contains("at least"));
         assert!(err(client("").replace(&format!("token_sha256 = \"{HASH}\""), "")).contains("needs token_sha256"));
         assert!(err(client("users = [\"a@example.com\"]")).contains("need an [oauth] section"));
+        assert!(err(format!("{}users = [\"a@x.y\"]\n", client(""))).contains("move `users` above [clients.allow]"));
     }
 
     #[test]

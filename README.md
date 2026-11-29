@@ -128,8 +128,8 @@ For clients that sign in with OAuth, such as a Claude connector set to **Sign in
    GET = ["https://example.com/status/*"]
    ```
 
-3. Add the two extra locations from [`deploy/nginx.conf`](deploy/nginx.conf). The browser of the person signing in opens `/oauth/authorize` and `/oauth/callback`, so these can't sit behind the Anthropic IP allowlist.
-4. In Claude, add the connector with the URL `https://<host>/web-search/mcp` and leave authentication at **Sign in**, with the OAuth client ID and secret empty. Claude registers itself and sends you through the provider's login.
+3. Add the two extra locations from [`deploy/nginx.conf`](deploy/nginx.conf). The browser of the person signing in opens `/oauth/authorize` and `/oauth/callback`, so these can't sit behind the Anthropic IP allowlist. The proxy must strip the `public_url` path prefix, as the snippet does: the server answers OAuth requests at `/oauth/…` and `/.well-known/…` only.
+4. In Claude, add the connector with the URL `https://<host>/web-search/mcp`, set authentication to **Sign in** and the OAuth client to **Register automatically**. Claude registers itself and sends you through the provider's login.
 
 How it works:
 
